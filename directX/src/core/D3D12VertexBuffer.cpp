@@ -75,7 +75,7 @@ size_t D3D12VertexBuffer_InputDesc::GetStride() const
         case DXGI_FORMAT_R32G32_FLOAT:      stride += 8;  break;
         case DXGI_FORMAT_R32G32B32_FLOAT:   stride += 12; break;
         case DXGI_FORMAT_R32G32B32A32_FLOAT:stride += 16; break;
-        default: break;
+        default: std::cout << "Unsupported input format!!\n"; break;
         }
     }
     return stride;

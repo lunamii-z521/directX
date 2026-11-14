@@ -39,7 +39,7 @@ bool D3D12Context::Init(HWND hwnd, uint32_t width, uint32_t height)
 
     // creating rtvs
     D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc = {};
-    rtvHeapDesc.NumDescriptors = FRAME_COUNT;
+    rtvHeapDesc.NumDescriptors = 4 * FRAME_COUNT;
     rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
     m_device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&m_rtvHeap));
@@ -55,28 +55,39 @@ bool D3D12Context::Init(HWND hwnd, uint32_t width, uint32_t height)
     }
 
     // creating cmd
-    m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&m_commandAllocator));
-    m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_commandAllocator.Get(), nullptr, IID_PPV_ARGS(&m_commandList));
+    for (UINT i = 0; i < FRAME_COUNT; i++)
+        m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&m_commandAllocators[i]));
+    m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_commandAllocators[0].Get(), nullptr, IID_PPV_ARGS(&m_commandList));
     m_commandList->Close();
-    m_commandAllocator->Reset();
-    m_commandList->Reset(m_commandAllocator.Get(), nullptr);
+    m_commandAllocators[0]->Reset();
+    m_commandList->Reset(m_commandAllocators[0].Get(), nullptr);
 
     // creating fence
     m_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_fence));
     m_fenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
 
+    D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
+    heapDesc.NumDescriptors = 10000;
+    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    m_device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&m_srvHeap));
+
     return true;
 }
 void D3D12Context::Shutdown()
 {
-    WaitForGPU();
     CloseHandle(m_fenceEvent);
 }
 
 void D3D12Context::BeginFrame()
 {
-    m_commandAllocator->Reset();
-    m_commandList->Reset(m_commandAllocator.Get(), nullptr);
+    if (m_fence->GetCompletedValue() < m_frameFenceValues[m_frameIndex])
+    {
+        m_fence->SetEventOnCompletion(m_frameFenceValues[m_frameIndex], m_fenceEvent);
+        WaitForSingleObject(m_fenceEvent, INFINITE);
+    }
+    m_commandAllocators[m_frameIndex]->Reset();
+    m_commandList->Reset(m_commandAllocators[m_frameIndex].Get(), nullptr);
 }
 
 void D3D12Context::EndFrame()
@@ -86,21 +97,90 @@ void D3D12Context::EndFrame()
     m_commandQueue->ExecuteCommandLists(_countof(ppCommandLists), ppCommandLists);
 
     m_swapChain->Present(1, 0);
-    WaitForGPU();
+
+    m_fenceValue++;
+    m_commandQueue->Signal(m_fence.Get(), m_fenceValue);
+    m_frameFenceValues[m_frameIndex] = m_fenceValue;
 
     m_frameIndex = m_swapChain->GetCurrentBackBufferIndex();
 }
 
-void D3D12Context::WaitForGPU()
+void D3D12Context::ClearRTV()
 {
-    m_fenceValue++;
-    m_commandQueue->Signal(m_fence.Get(), m_fenceValue);
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = GetCurrentRTVHandle();
+    m_commandList->ClearRenderTargetView(rtvHandle, clearColor, 0, nullptr);
+}
 
-    if (m_fence->GetCompletedValue() < m_fenceValue)
-    {
-        m_fence->SetEventOnCompletion(m_fenceValue, m_fenceEvent);
-        WaitForSingleObject(m_fenceEvent, INFINITE);
-    }
+void D3D12Context::CreateSRV(ID3D12Resource* pTexture)
+{
+    UINT descriptorSize = m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    CD3DX12_CPU_DESCRIPTOR_HANDLE cpuHandle(m_srvHeap->GetCPUDescriptorHandleForHeapStart(), m_texIndex++, descriptorSize);
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Texture2D.MipLevels = 1;
+
+    m_device->CreateShaderResourceView(pTexture, &srvDesc, cpuHandle);
+}
+
+void D3D12Context::CreateDSV(uint32_t width, uint32_t height)
+{
+
+    D3D12_RESOURCE_DESC depthDesc = {};
+    depthDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    depthDesc.Alignment = 0;
+    depthDesc.Width = width;
+    depthDesc.Height = height;
+    depthDesc.DepthOrArraySize = 1;
+    depthDesc.MipLevels = 1;
+    depthDesc.Format = DXGI_FORMAT_D32_FLOAT; // 32-bit float depth
+    depthDesc.SampleDesc.Count = 1;
+    depthDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+
+    D3D12_HEAP_PROPERTIES depthHeapProps = {};
+    depthHeapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    D3D12_CLEAR_VALUE depthOptimizedClearValue = {};
+    depthOptimizedClearValue.Format = DXGI_FORMAT_D32_FLOAT;
+    depthOptimizedClearValue.DepthStencil.Depth = 1.0f; // Clear to farthest depth (1.0)
+    depthOptimizedClearValue.DepthStencil.Stencil = 0;
+
+    m_device->CreateCommittedResource(
+        &depthHeapProps,
+        D3D12_HEAP_FLAG_NONE,
+        &depthDesc,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE, // Initial state
+        &depthOptimizedClearValue,
+        IID_PPV_ARGS(&m_depthStencilBuffer)
+    );
+
+    D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc = {};
+    dsvHeapDesc.NumDescriptors = 1;
+    dsvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    m_device->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&m_dsvHeap));
+
+    // Create the Depth-Stencil View
+    D3D12_DEPTH_STENCIL_VIEW_DESC dsvViewDesc = {};
+    dsvViewDesc.Format = DXGI_FORMAT_D32_FLOAT;
+    dsvViewDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    dsvViewDesc.Flags = D3D12_DSV_FLAG_NONE;
+    dsvViewDesc.Texture2D.MipSlice = 0;
+
+    m_device->CreateDepthStencilView(
+        m_depthStencilBuffer.Get(),
+        &dsvViewDesc,
+        m_dsvHeap->GetCPUDescriptorHandleForHeapStart()
+    );
+}
+void D3D12Context::ClearDSV()
+{
+    m_commandList->ClearDepthStencilView(
+        m_dsvHeap->GetCPUDescriptorHandleForHeapStart(),
+        D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr
+    );
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE D3D12Context::GetCurrentRTVHandle() const
@@ -108,4 +188,159 @@ D3D12_CPU_DESCRIPTOR_HANDLE D3D12Context::GetCurrentRTVHandle() const
     D3D12_CPU_DESCRIPTOR_HANDLE res(m_rtvHeap->GetCPUDescriptorHandleForHeapStart());
     res.ptr += m_frameIndex * m_rtvDescriptorSize;
     return res;
+}
+
+void D3D12Context::CreateGBuffers(uint32_t width, uint32_t height)
+{
+    D3D12_HEAP_PROPERTIES heapProps = {};
+    heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    // Helper lambda to create a render target texture
+    auto CreateRTResource = [&](DXGI_FORMAT format, ComPtr<ID3D12Resource>& outResource)
+    {
+        D3D12_RESOURCE_DESC desc = {};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = width;
+        desc.Height = height;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = format;
+        desc.SampleDesc.Count = 1;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+        D3D12_CLEAR_VALUE clearValue = {};
+        clearValue.Format = format;
+        clearValue.Color[0] = 0.0f; clearValue.Color[1] = 0.0f;
+        clearValue.Color[2] = 0.0f; clearValue.Color[3] = 0.0f;
+
+        m_device->CreateCommittedResource(
+            &heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 
+            &clearValue,
+            IID_PPV_ARGS(&outResource)
+        );
+    };
+
+    for (UINT i = 0; i < FRAME_COUNT; i++)
+    {
+        CreateRTResource(DXGI_FORMAT_R8G8B8A8_UNORM, m_gBuffers[i].albedoTexture);
+        CreateRTResource(DXGI_FORMAT_R16G16B16A16_FLOAT, m_gBuffers[i].normalTexture);
+        CreateRTResource(DXGI_FORMAT_R8G8B8A8_UNORM, m_gBuffers[i].materialTexture);
+
+        uint32_t baseIndex = FRAME_COUNT + (i * 3);
+        CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandle(
+            m_rtvHeap->GetCPUDescriptorHandleForHeapStart(),
+            baseIndex,
+            m_rtvDescriptorSize
+        );
+
+        m_device->CreateRenderTargetView(m_gBuffers[i].albedoTexture.Get(), nullptr, rtvHandle);
+        rtvHandle.ptr += m_rtvDescriptorSize;
+
+        m_device->CreateRenderTargetView(m_gBuffers[i].normalTexture.Get(), nullptr, rtvHandle);
+        rtvHandle.ptr += m_rtvDescriptorSize;
+
+        m_device->CreateRenderTargetView(m_gBuffers[i].materialTexture.Get(), nullptr, rtvHandle);
+    }
+}
+
+void D3D12Context::CreateGBufferSRVs()
+{
+    UINT descriptorSize = m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    for (UINT i = 0; i < FRAME_COUNT; i++)
+    {
+        // 1. Albedo SRV
+        CD3DX12_CPU_DESCRIPTOR_HANDLE albedoCpuHandle(
+            m_srvHeap->GetCPUDescriptorHandleForHeapStart(),
+            m_texIndex++,
+            descriptorSize
+        );
+        D3D12_SHADER_RESOURCE_VIEW_DESC albedoDesc = {};
+        albedoDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        albedoDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        albedoDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        albedoDesc.Texture2D.MipLevels = 1;
+        m_device->CreateShaderResourceView(m_gBuffers[i].albedoTexture.Get(), &albedoDesc, albedoCpuHandle);
+
+        // 2. Normal SRV
+        CD3DX12_CPU_DESCRIPTOR_HANDLE normalCpuHandle(
+            m_srvHeap->GetCPUDescriptorHandleForHeapStart(),
+            m_texIndex++,
+            descriptorSize
+        );
+        D3D12_SHADER_RESOURCE_VIEW_DESC normalDesc = albedoDesc;
+        normalDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        m_device->CreateShaderResourceView(m_gBuffers[i].normalTexture.Get(), &normalDesc, normalCpuHandle);
+
+        // 3. Material SRV
+        CD3DX12_CPU_DESCRIPTOR_HANDLE materialCpuHandle(
+            m_srvHeap->GetCPUDescriptorHandleForHeapStart(),
+            m_texIndex++,
+            descriptorSize
+        );
+        D3D12_SHADER_RESOURCE_VIEW_DESC materialDesc = albedoDesc;
+        materialDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        m_device->CreateShaderResourceView(m_gBuffers[i].materialTexture.Get(), &materialDesc, materialCpuHandle);
+    }
+}
+
+void D3D12Context::TransitionGBuffersToRead()
+{
+    D3D12_RESOURCE_BARRIER barriers[3] = {};
+    barriers[0] = CD3DX12_RESOURCE_BARRIER::Transition(
+        m_gBuffers[m_frameIndex].albedoTexture.Get(),
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+    );
+    barriers[1] = CD3DX12_RESOURCE_BARRIER::Transition(
+        m_gBuffers[m_frameIndex].normalTexture.Get(),
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+    );
+    barriers[2] = CD3DX12_RESOURCE_BARRIER::Transition(
+        m_gBuffers[m_frameIndex].materialTexture.Get(),
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+    );
+
+    m_commandList->ResourceBarrier(3, barriers);
+}
+
+void D3D12Context::ConfigMRT()
+{
+    D3D12_RESOURCE_BARRIER barriers[3] = {};
+    barriers[0] = CD3DX12_RESOURCE_BARRIER::Transition(
+        m_gBuffers[m_frameIndex].albedoTexture.Get(),
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_RENDER_TARGET
+    );
+    barriers[1] = CD3DX12_RESOURCE_BARRIER::Transition(
+        m_gBuffers[m_frameIndex].normalTexture.Get(),
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_RENDER_TARGET
+    );
+    barriers[2] = CD3DX12_RESOURCE_BARRIER::Transition(
+        m_gBuffers[m_frameIndex].materialTexture.Get(),
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_RENDER_TARGET
+    );
+    m_commandList->ResourceBarrier(3, barriers);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = GetCurrentRTVHandle();
+    D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle = m_dsvHeap->GetCPUDescriptorHandleForHeapStart();
+
+    uint32_t baseIndex = FRAME_COUNT + m_frameIndex * 3;
+
+    CD3DX12_CPU_DESCRIPTOR_HANDLE albedoHandle(m_rtvHeap->GetCPUDescriptorHandleForHeapStart(), baseIndex + 0, m_rtvDescriptorSize);
+    CD3DX12_CPU_DESCRIPTOR_HANDLE normalHandle(m_rtvHeap->GetCPUDescriptorHandleForHeapStart(), baseIndex + 1, m_rtvDescriptorSize);
+    CD3DX12_CPU_DESCRIPTOR_HANDLE materialHandle(m_rtvHeap->GetCPUDescriptorHandleForHeapStart(), baseIndex + 2, m_rtvDescriptorSize);
+
+    CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandles[] = {albedoHandle, normalHandle, materialHandle};
+
+    m_commandList->OMSetRenderTargets(3, rtvHandles, FALSE, &dsvHandle);
+
+    m_commandList->ClearRenderTargetView(albedoHandle, clearColor, 0, nullptr);
+    m_commandList->ClearRenderTargetView(normalHandle, clearColor, 0, nullptr);
+    m_commandList->ClearRenderTargetView(materialHandle, clearColor, 0, nullptr);
 }

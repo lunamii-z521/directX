@@ -1,30 +1,163 @@
 #include "pch.h"
 
-#define STB_IMAGE_IMPLEMENTATION
-#include "stb_image/stb_image.h"
-
 #include "core/D3D12Context.h"
 #include "core/D3D12VertexBuffer.h"
 #include "core/D3D12IndexBuffer.h"
+#include "core/D3D12Texture.h"
 
 constexpr uint32_t WIDTH = 1280;
 constexpr uint32_t HEIGHT = 720;
 D3D12Context context;
 
-struct Vertex
-{
-    XMFLOAT3 position; // x, y, z
-    XMFLOAT4 color;    // r, g, b, a
-};
-static constexpr UINT CalculateConstantBufferSize(UINT byteSize)
-{
-    return (byteSize + 255) & ~255;
-}
+static constexpr UINT CalculateConstantBufferSize(UINT byteSize) { return (byteSize + 255) & ~255; }
 struct ObjectConstants
 {
-    XMMATRIX model = XMMatrixIdentity();
-    XMMATRIX vp = XMMatrixIdentity();
+    XMMATRIX model;         // 64 bytes
+    uint32_t diffuseIndex;  // 4 bytes
+    uint32_t normalIndex;   // 4 bytes
+    uint32_t specularIndex; // 4 bytes
+
+    uint32_t padding;       // 4 bytes (pads total size to 80 bytes)
 };
+struct FrameConstants
+{
+    XMMATRIX viewProj;
+    XMFLOAT4 lightPosition;
+    XMFLOAT4 viewPosition;
+};
+struct LightingConstants
+{
+    XMFLOAT4 lightPosition;
+    XMFLOAT4 viewPosition;
+    uint32_t frameIndex;
+    uint32_t padding[3];
+};
+
+static ComPtr<ID3D12RootSignature> CreateRootSig()
+{
+    D3D12_DESCRIPTOR_RANGE srvRange = {};
+    srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srvRange.NumDescriptors = UINT_MAX; // Unbounded
+    srvRange.BaseShaderRegister = 0;   // Matches register(t0)
+    srvRange.RegisterSpace = 0;
+    srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+    D3D12_ROOT_PARAMETER rootParams[3] = {};
+
+    // 0: Object Constants (b0)
+    rootParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rootParams[0].Descriptor.ShaderRegister = 0;
+    rootParams[0].Descriptor.RegisterSpace = 0;
+    rootParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    // 1: Frame Constants (b1)
+    rootParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rootParams[1].Descriptor.ShaderRegister = 1;
+    rootParams[1].Descriptor.RegisterSpace = 0;
+    rootParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    // 2: Bindless Textures Table (t0...)
+    rootParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rootParams[2].DescriptorTable.NumDescriptorRanges = 1;
+    rootParams[2].DescriptorTable.pDescriptorRanges = &srvRange;
+    rootParams[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    D3D12_STATIC_SAMPLER_DESC samplerDesc = {};
+    samplerDesc.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    samplerDesc.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    samplerDesc.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    samplerDesc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    samplerDesc.ShaderRegister = 0; // s0
+    samplerDesc.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    D3D12_ROOT_SIGNATURE_DESC rootSignatureDesc = {};
+    rootSignatureDesc.NumParameters = 3;
+    rootSignatureDesc.pParameters = rootParams;
+    rootSignatureDesc.NumStaticSamplers = 1;
+    rootSignatureDesc.pStaticSamplers = &samplerDesc;
+    rootSignatureDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+
+    ComPtr<ID3DBlob> signatureBlob;
+    ComPtr<ID3DBlob> errorBlob;
+    HRESULT hr = D3D12SerializeRootSignature(&rootSignatureDesc, D3D_ROOT_SIGNATURE_VERSION_1, &signatureBlob, &errorBlob);
+    if (FAILED(hr))
+    {
+        if (errorBlob)
+            std::cout << "Root Signature Error:\n" << static_cast<char*>(errorBlob->GetBufferPointer()) << std::endl;
+        return {};
+    }
+
+    ComPtr<ID3D12RootSignature> rootSignature;
+    hr = context.GetDevice()->CreateRootSignature(
+        0,
+        signatureBlob->GetBufferPointer(),
+        signatureBlob->GetBufferSize(),
+        IID_PPV_ARGS(&rootSignature)
+    );
+    return rootSignature;
+}
+static bool CompileShaderPair(
+    const std::wstring& filename,
+    const std::string& vsEntryPoint,
+    const std::string& psEntryPoint,
+    ComPtr<ID3DBlob>& outVSBlob,
+    ComPtr<ID3DBlob>& outPSBlob)
+{
+    UINT compileFlags = D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES;
+    #ifdef _DEBUG
+    compileFlags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+    #endif
+
+    ComPtr<ID3DBlob> errorBlob;
+
+    // 1. Compile Vertex Shader (vs_5_1)
+    HRESULT hr = D3DCompileFromFile(
+        filename.c_str(),
+        nullptr,
+        nullptr,
+        vsEntryPoint.c_str(),
+        "vs_5_1",
+        compileFlags,
+        0,
+        &outVSBlob,
+        &errorBlob
+    );
+
+    if (FAILED(hr))
+    {
+        if (errorBlob)
+        {
+            std::cout << "Vertex Shader Compilation Error (" << vsEntryPoint << "):\n"
+                << static_cast<char*>(errorBlob->GetBufferPointer()) << std::endl;
+        }
+        return false;
+    }
+
+    // 2. Compile Pixel Shader (ps_5_1)
+    hr = D3DCompileFromFile(
+        filename.c_str(),
+        nullptr,
+        nullptr,
+        psEntryPoint.c_str(),
+        "ps_5_1",
+        compileFlags,
+        0,
+        &outPSBlob,
+        &errorBlob
+    );
+
+    if (FAILED(hr))
+    {
+        if (errorBlob)
+        {
+            std::cout << "Pixel Shader Compilation Error (" << psEntryPoint << "):\n"
+                << static_cast<char*>(errorBlob->GetBufferPointer()) << std::endl;
+        }
+        return false;
+    }
+
+    return true;
+}
 
 int main()
 {
@@ -36,376 +169,186 @@ int main()
     #ifdef _DEBUG
     ComPtr<ID3D12Debug> debugController;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debugController))))
-    {
         debugController->EnableDebugLayer();
-    }
     #endif
     context.Init(hwnd, WIDTH, HEIGHT);
     context.BeginFrame();
 
-    float quadVertices[] = {
-    -0.5f,  0.5f, 2.0f,  1.0f, 1.0f, 1.0f, 1.0f,  0.f, 1.f, // 0: Top-Left
-     0.5f,  0.5f, 2.0f,  1.0f, 1.0f, 1.0f, 1.0f,  1.f, 1.f, // 1: Top-Right
-     0.5f, -0.5f, 2.0f,  1.0f, 1.0f, 1.0f, 1.0f,  1.f, 0.f, // 2: Bottom-Right
-    -0.5f, -0.5f, 2.0f,  1.0f, 1.0f, 1.0f, 1.0f,  0.f, 0.f, // 3: Bottom-Left
+    float cubeVertices[] = {
+        -0.5f,  0.5f, -0.5f,     0.0f, 0.0f,       0.0f,  0.0f, -1.0f,      1.0f,  0.0f,  0.0f, // 0
+         0.5f,  0.5f, -0.5f,     1.0f, 0.0f,       0.0f,  0.0f, -1.0f,      1.0f,  0.0f,  0.0f, // 1
+         0.5f, -0.5f, -0.5f,     1.0f, 1.0f,       0.0f,  0.0f, -1.0f,      1.0f,  0.0f,  0.0f, // 2
+        -0.5f, -0.5f, -0.5f,     0.0f, 1.0f,       0.0f,  0.0f, -1.0f,      1.0f,  0.0f,  0.0f, // 3
+
+         0.5f,  0.5f,  0.5f,     0.0f, 0.0f,       0.0f,  0.0f,  1.0f,     -1.0f,  0.0f,  0.0f, // 4
+        -0.5f,  0.5f,  0.5f,     1.0f, 0.0f,       0.0f,  0.0f,  1.0f,     -1.0f,  0.0f,  0.0f, // 5
+        -0.5f, -0.5f,  0.5f,     1.0f, 1.0f,       0.0f,  0.0f,  1.0f,     -1.0f,  0.0f,  0.0f, // 6
+         0.5f, -0.5f,  0.5f,     0.0f, 1.0f,       0.0f,  0.0f,  1.0f,     -1.0f,  0.0f,  0.0f, // 7
+
+        -0.5f,  0.5f,  0.5f,     0.0f, 0.0f,      -1.0f,  0.0f,  0.0f,      0.0f,  0.0f,  1.0f, // 8
+        -0.5f,  0.5f, -0.5f,     1.0f, 0.0f,      -1.0f,  0.0f,  0.0f,      0.0f,  0.0f,  1.0f, // 9
+        -0.5f, -0.5f, -0.5f,     1.0f, 1.0f,      -1.0f,  0.0f,  0.0f,      0.0f,  0.0f,  1.0f, // 10
+        -0.5f, -0.5f,  0.5f,     0.0f, 1.0f,      -1.0f,  0.0f,  0.0f,      0.0f,  0.0f,  1.0f, // 11
+
+         0.5f,  0.5f, -0.5f,     0.0f, 0.0f,       1.0f,  0.0f,  0.0f,      0.0f,  0.0f, -1.0f, // 12
+         0.5f,  0.5f,  0.5f,     1.0f, 0.0f,       1.0f,  0.0f,  0.0f,      0.0f,  0.0f, -1.0f, // 13
+         0.5f, -0.5f,  0.5f,     1.0f, 1.0f,       1.0f,  0.0f,  0.0f,      0.0f,  0.0f, -1.0f, // 14
+         0.5f, -0.5f, -0.5f,     0.0f, 1.0f,       1.0f,  0.0f,  0.0f,      0.0f,  0.0f, -1.0f, // 15
+
+         -0.5f,  0.5f,  0.5f,     0.0f, 0.0f,       0.0f,  1.0f,  0.0f,      1.0f,  0.0f,  0.0f, // 16
+          0.5f,  0.5f,  0.5f,     1.0f, 0.0f,       0.0f,  1.0f,  0.0f,      1.0f,  0.0f,  0.0f, // 17
+          0.5f,  0.5f, -0.5f,     1.0f, 1.0f,       0.0f,  1.0f,  0.0f,      1.0f,  0.0f,  0.0f, // 18
+         -0.5f,  0.5f, -0.5f,     0.0f, 1.0f,       0.0f,  1.0f,  0.0f,      1.0f,  0.0f,  0.0f, // 19
+
+         -0.5f, -0.5f, -0.5f,     0.0f, 0.0f,       0.0f, -1.0f,  0.0f,      1.0f,  0.0f,  0.0f, // 20
+          0.5f, -0.5f, -0.5f,     1.0f, 0.0f,       0.0f, -1.0f,  0.0f,      1.0f,  0.0f,  0.0f, // 21
+          0.5f, -0.5f,  0.5f,     1.0f, 1.0f,       0.0f, -1.0f,  0.0f,      1.0f,  0.0f,  0.0f, // 22
+         -0.5f, -0.5f,  0.5f,     0.0f, 1.0f,       0.0f, -1.0f,  0.0f,      1.0f,  0.0f,  0.0f  // 23
     };
-    uint32_t quadIndices[] = {
-    0, 1, 2, // Triangle 1: Top-Left -> Top-Right -> Bottom-Right
-    0, 2, 3  // Triangle 2: Top-Left -> Bottom-Right -> Bottom-Left
+    uint32_t cubeIndices[] = {
+        // Front Face
+        0, 1, 2,  0, 2, 3,
+        // Back Face
+        4, 5, 6,  4, 6, 7,
+        // Left Face
+        8, 9, 10, 8, 10, 11,
+        // Right Face
+        12, 13, 14, 12, 14, 15,
+        // Top Face
+        16, 17, 18, 16, 18, 19,
+        // Bottom Face
+        20, 21, 22, 20, 22, 23
     };
-    D3D12VertexBuffer vb(quadVertices, sizeof(quadVertices),
-                        {{"POSITION", DXGI_FORMAT_R32G32B32_FLOAT}, {"COLOR", DXGI_FORMAT_R32G32B32A32_FLOAT}, {"TEXCOORD", DXGI_FORMAT_R32G32_FLOAT}});
-    D3D12IndexBuffer ib(quadIndices, sizeof(quadIndices));
+    D3D12VertexBuffer_InputDesc inputDesc = {
+        { "POSITION", DXGI_FORMAT_R32G32B32_FLOAT },
+        { "TEXCOORD", DXGI_FORMAT_R32G32_FLOAT },
+        { "NORMAL",   DXGI_FORMAT_R32G32B32_FLOAT },
+        { "TANGENT",  DXGI_FORMAT_R32G32B32_FLOAT },
+    };
+    D3D12VertexBuffer vb(cubeVertices, sizeof(cubeVertices), inputDesc);
+    D3D12IndexBuffer ib(cubeIndices, sizeof(cubeIndices));
     
-    #pragma region texture
-    int width, height, channels;
-    unsigned char* imageData = stbi_load("assets/brick_diffuse.png", &width, &height, &channels, 4);
-    if (!imageData) { std::cout << "Failed to load texture image!\n"; return -1; }
-    UINT64 imageSize = static_cast<UINT64>(width) * height * 4;
+    D3D12Texture diff("assets/brick_diffuse.png");
+    D3D12Texture norm("assets/brick_normal.png");
+    D3D12Texture spec("assets/brick_specular.png");
+    context.CreateSRV(diff.GetTextureResource().Get());
+    context.CreateSRV(norm.GetTextureResource().Get());
+    context.CreateSRV(spec.GetTextureResource().Get());
+    context.CreateDSV(WIDTH, HEIGHT);
 
-    ComPtr<ID3D12Resource> textureResource;
-    D3D12_RESOURCE_DESC textureDesc = {};
-    textureDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    textureDesc.Alignment = 0;
-    textureDesc.Width = width;
-    textureDesc.Height = height;
-    textureDesc.DepthOrArraySize = 1;
-    textureDesc.MipLevels = 1;
-    textureDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    textureDesc.SampleDesc.Count = 1;
-    textureDesc.SampleDesc.Quality = 0;
-    textureDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    textureDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    context.CreateGBuffers(WIDTH, HEIGHT);
+    context.CreateGBufferSRVs();
 
-    D3D12_HEAP_PROPERTIES defaultHeapProps = {};
-    defaultHeapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+    ComPtr<ID3DBlob> gbufferVS, gbufferPS;
+    CompileShaderPair(L"assets/gbuffer.hlsl", "VSMain", "PSMain", gbufferVS, gbufferPS);
 
-    context.GetDevice()->CreateCommittedResource(
-        &defaultHeapProps,
-        D3D12_HEAP_FLAG_NONE,
-        &textureDesc,
-        D3D12_RESOURCE_STATE_COPY_DEST,
-        nullptr,
-        IID_PPV_ARGS(&textureResource)
-    );
+    ComPtr<ID3DBlob> lightingVS, lightingPS;
+    CompileShaderPair(L"assets/lighting.hlsl", "VSFullScreen", "PSLighting", lightingVS, lightingPS);
 
-    ComPtr<ID3D12Resource> uploadHeap;
+    ComPtr<ID3D12RootSignature> rootSig = CreateRootSig();
 
-    UINT64 uploadBufferSize = 0;
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT ayakLayout;
-    UINT numRows = 0;
-    UINT64 rowSizeInBytes = 0;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC gbufferPsoDesc = {};
+    gbufferPsoDesc.pRootSignature = rootSig.Get();
+    gbufferPsoDesc.VS = {gbufferVS->GetBufferPointer(), gbufferVS->GetBufferSize()};
+    gbufferPsoDesc.PS = {gbufferPS->GetBufferPointer(), gbufferPS->GetBufferSize()};
+    gbufferPsoDesc.InputLayout = vb.GetInputDesc(); // Requires Position, UV, Normal, Tangent
+    gbufferPsoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    gbufferPsoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+    gbufferPsoDesc.RasterizerState.DepthClipEnable = TRUE;
+    gbufferPsoDesc.DepthStencilState.DepthEnable = TRUE;
+    gbufferPsoDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    gbufferPsoDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    gbufferPsoDesc.SampleMask = UINT_MAX;
+    gbufferPsoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    gbufferPsoDesc.NumRenderTargets = 3;
+    gbufferPsoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    gbufferPsoDesc.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    gbufferPsoDesc.RTVFormats[2] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    gbufferPsoDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    gbufferPsoDesc.SampleDesc.Count = 1;
+    ComPtr<ID3D12PipelineState> gbufferPSO;
+    context.GetDevice()->CreateGraphicsPipelineState(&gbufferPsoDesc, IID_PPV_ARGS(&gbufferPSO));
 
-    context.GetDevice()->GetCopyableFootprints(&textureDesc, 0, 1, 0, &ayakLayout, &numRows, &rowSizeInBytes, &uploadBufferSize);
-
-    D3D12_HEAP_PROPERTIES uploadHeapProps = {};
-    uploadHeapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
-
-    D3D12_RESOURCE_DESC uploadBufferDesc = {};
-    uploadBufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    uploadBufferDesc.Width = uploadBufferSize;
-    uploadBufferDesc.Height = 1;
-    uploadBufferDesc.DepthOrArraySize = 1;
-    uploadBufferDesc.MipLevels = 1;
-    uploadBufferDesc.Format = DXGI_FORMAT_UNKNOWN;
-    uploadBufferDesc.SampleDesc.Count = 1;
-    uploadBufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-    context.GetDevice()->CreateCommittedResource(
-        &uploadHeapProps,
-        D3D12_HEAP_FLAG_NONE,
-        &uploadBufferDesc,
-        D3D12_RESOURCE_STATE_GENERIC_READ,
-        nullptr,
-        IID_PPV_ARGS(&uploadHeap)
-    );
-
-    // Map upload heap and copy row by row to respect row pitch padding
-    UINT8* mappedUpload = nullptr;
-    uploadHeap->Map(0, nullptr, reinterpret_cast<void**>(&mappedUpload));
-
-    for (UINT y = 0; y < numRows; ++y)
-    {
-        memcpy(
-            mappedUpload + ayakLayout.Offset + y * ayakLayout.Footprint.RowPitch,
-            imageData + y * width * 4,
-            width * 4
-        );
-    }
-    uploadHeap->Unmap(0, nullptr);
-    stbi_image_free(imageData); // Free CPU image memory
-
-    // Record copy command from upload heap -> default VRAM heap
-    D3D12_TEXTURE_COPY_LOCATION dstLocation = {};
-    dstLocation.pResource = textureResource.Get();
-    dstLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    dstLocation.SubresourceIndex = 0;
-
-    D3D12_TEXTURE_COPY_LOCATION srcLocation = {};
-    srcLocation.pResource = uploadHeap.Get();
-    srcLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    srcLocation.PlacedFootprint = ayakLayout;
-
-    context.GetCommandList()->CopyTextureRegion(&dstLocation, 0, 0, 0, &srcLocation, nullptr);
-
-    // Transition resource state: COPY_DEST -> PIXEL_SHADER_RESOURCE (ready for sampling)
-    D3D12_RESOURCE_BARRIER barrier = {};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition.pResource = textureResource.Get();
-    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    context.GetCommandList()->ResourceBarrier(1, &barrier);
-    #pragma endregion
-
-    ComPtr<ID3D12Resource> depthStencilBuffer;
-
-    D3D12_RESOURCE_DESC depthDesc = {};
-    depthDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    depthDesc.Alignment = 0;
-    depthDesc.Width = WIDTH;
-    depthDesc.Height = HEIGHT;
-    depthDesc.DepthOrArraySize = 1;
-    depthDesc.MipLevels = 1;
-    depthDesc.Format = DXGI_FORMAT_D32_FLOAT; // 32-bit float depth
-    depthDesc.SampleDesc.Count = 1;
-    depthDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL; 
-
-    D3D12_HEAP_PROPERTIES depthHeapProps = {};
-    depthHeapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
-
-    D3D12_CLEAR_VALUE depthOptimizedClearValue = {};
-    depthOptimizedClearValue.Format = DXGI_FORMAT_D32_FLOAT;
-    depthOptimizedClearValue.DepthStencil.Depth = 1.0f; // Clear to farthest depth (1.0)
-    depthOptimizedClearValue.DepthStencil.Stencil = 0;
-
-    context.GetDevice()->CreateCommittedResource(
-        &depthHeapProps,
-        D3D12_HEAP_FLAG_NONE,
-        &depthDesc,
-        D3D12_RESOURCE_STATE_DEPTH_WRITE, // Initial state
-        &depthOptimizedClearValue,
-        IID_PPV_ARGS(&depthStencilBuffer)
-    );
-
-    ComPtr<ID3D12DescriptorHeap> dsvHeap;
-
-    D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc = {};
-    dsvHeapDesc.NumDescriptors = 1;
-    dsvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
-    context.GetDevice()->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&dsvHeap));
-
-    // Create the Depth-Stencil View
-    D3D12_DEPTH_STENCIL_VIEW_DESC dsvViewDesc = {};
-    dsvViewDesc.Format = DXGI_FORMAT_D32_FLOAT;
-    dsvViewDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-    dsvViewDesc.Flags = D3D12_DSV_FLAG_NONE;
-    dsvViewDesc.Texture2D.MipSlice = 0;
-
-    context.GetDevice()->CreateDepthStencilView(
-        depthStencilBuffer.Get(),
-        &dsvViewDesc,
-        dsvHeap->GetCPUDescriptorHandleForHeapStart()
-    );
-
-
-    // 1. Create Descriptor Heap
-    ComPtr<ID3D12DescriptorHeap> srvHeap;
-    D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc = {};
-    srvHeapDesc.NumDescriptors = 1; // Room for 1 texture SRV
-    srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE; // Must be shader-visible!
-    context.GetDevice()->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&srvHeap));
-
-    // 2. Create the SRV inside the heap
-    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srvDesc.Format = textureDesc.Format;
-    srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srvDesc.Texture2D.MipLevels = 1;
-
-    context.GetDevice()->CreateShaderResourceView(
-        textureResource.Get(),
-        &srvDesc,
-        srvHeap->GetCPUDescriptorHandleForHeapStart()
-    );
-
-    #pragma region root signature
-    D3D12_DESCRIPTOR_RANGE srvRange = {};
-    srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    srvRange.NumDescriptors = 1;
-    srvRange.BaseShaderRegister = 0; // Corresponds to t0
-    srvRange.RegisterSpace = 0;
-    srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
-
-    D3D12_ROOT_PARAMETER rootParams[2] = {};
-
-    rootParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    rootParams[0].Descriptor.ShaderRegister = 0;
-    rootParams[0].Descriptor.RegisterSpace = 0;
-    rootParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
-
-    rootParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    rootParams[1].DescriptorTable.NumDescriptorRanges = 1;
-    rootParams[1].DescriptorTable.pDescriptorRanges = &srvRange;
-    rootParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-
-    D3D12_STATIC_SAMPLER_DESC samplerDesc = {};
-    samplerDesc.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-    samplerDesc.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-    samplerDesc.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-    samplerDesc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-    samplerDesc.ShaderRegister = 0; // Corresponds to s0
-    samplerDesc.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-
-    ComPtr<ID3D12RootSignature> rootSignature;
-    D3D12_ROOT_SIGNATURE_DESC rootSignatureDesc = {};
-    rootSignatureDesc.NumParameters = 2;
-    rootSignatureDesc.pParameters = rootParams;
-    rootSignatureDesc.NumStaticSamplers = 1;
-    rootSignatureDesc.pStaticSamplers = &samplerDesc;
-    rootSignatureDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
-    ComPtr<ID3DBlob> signatureBlob;
-    ComPtr<ID3DBlob> errorBlob;
-    HRESULT hr = D3D12SerializeRootSignature(&rootSignatureDesc, D3D_ROOT_SIGNATURE_VERSION_1, &signatureBlob, &errorBlob);
-    if (FAILED(hr))
-    {
-        if (errorBlob)
-        {
-            std::cout << "Root Signature Error:\n"
-                << static_cast<char*>(errorBlob->GetBufferPointer()) << std::endl;
-        }
-        return -1;
-    }
-    hr = context.GetDevice()->CreateRootSignature(
-        0,
-        signatureBlob->GetBufferPointer(),
-        signatureBlob->GetBufferSize(),
-        IID_PPV_ARGS(&rootSignature)
-    );
-    if (FAILED(hr))
-    {
-        std::cout << "Failed to create Root Signature! HR: " << std::hex << hr << std::endl;
-        return -1;
-    }
-    #pragma endregion
-    #pragma region shaders
-    ComPtr<ID3DBlob> vertexShader;
-    ComPtr<ID3DBlob> pixelShader;
-    UINT compileFlags = 0;
-    #ifdef _DEBUG
-    compileFlags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
-    #endif
-    hr = D3DCompileFromFile(
-        L"assets/shader.hlsl",
-        nullptr,
-        nullptr,
-        "VSMain",
-        "vs_5_0",
-        compileFlags,
-        0,
-        &vertexShader,
-        &errorBlob
-    );
-    if (FAILED(hr))
-    {
-        if (errorBlob)
-        {
-            std::cout << "Vertex Shader Error:\n" << static_cast<char*>(errorBlob->GetBufferPointer()) << std::endl;
-        }
-        return -1;
-    }
-    hr = D3DCompileFromFile(
-        L"assets/shader.hlsl",
-        nullptr,
-        nullptr,
-        "PSMain",
-        "ps_5_0",
-        compileFlags,
-        0,
-        &pixelShader,
-        &errorBlob
-    );
-    if (FAILED(hr))
-    {
-        if (errorBlob)
-        {
-            std::cout << "Pixel Shader Error:\n" << static_cast<char*>(errorBlob->GetBufferPointer()) << std::endl;
-        }
-        return -1;
-    }
-    #pragma endregion
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC lightingPsoDesc = gbufferPsoDesc;
+    lightingPsoDesc.VS = {lightingVS->GetBufferPointer(), lightingVS->GetBufferSize()};
+    lightingPsoDesc.PS = {lightingPS->GetBufferPointer(), lightingPS->GetBufferSize()};
+    lightingPsoDesc.InputLayout = {nullptr, 0}; // No vertex buffer needed!
+    lightingPsoDesc.NumRenderTargets = 1;       // Drawing to swap chain back buffer
+    lightingPsoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    lightingPsoDesc.RTVFormats[1] = DXGI_FORMAT_UNKNOWN;
+    lightingPsoDesc.RTVFormats[2] = DXGI_FORMAT_UNKNOWN;
+    lightingPsoDesc.DSVFormat = DXGI_FORMAT_UNKNOWN; // No depth testing for fullscreen quad
+    lightingPsoDesc.DepthStencilState.DepthEnable = FALSE;
+    lightingPsoDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    lightingPsoDesc.DepthStencilState.StencilEnable = FALSE;
+    lightingPsoDesc.SampleMask = UINT_MAX;
+    lightingPsoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    lightingPsoDesc.NumRenderTargets = 1;
+    ComPtr<ID3D12PipelineState> lightingPSO;
+    context.GetDevice()->CreateGraphicsPipelineState(&lightingPsoDesc, IID_PPV_ARGS(&lightingPSO));
     #pragma region cb
-    ComPtr<ID3D12Resource> constantBuffer;
-    UINT8* pMappedConstantBuffer = nullptr;
+    ComPtr<ID3D12Resource> objectCB;
+    UINT8* pMappedObjectCB = nullptr;
     D3D12_HEAP_PROPERTIES cbHeapProps = {};
     cbHeapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
-    D3D12_RESOURCE_DESC cbDesc = {};
-    cbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    cbDesc.Width = CalculateConstantBufferSize(sizeof(ObjectConstants));
-    cbDesc.Height = 1;
-    cbDesc.DepthOrArraySize = 1;
-    cbDesc.MipLevels = 1;
-    cbDesc.Format = DXGI_FORMAT_UNKNOWN;
-    cbDesc.SampleDesc.Count = 1;
-    cbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_RESOURCE_DESC objectCBDesc = {};
+    objectCBDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    objectCBDesc.Width = CalculateConstantBufferSize(sizeof(ObjectConstants));
+    objectCBDesc.Height = 1;
+    objectCBDesc.DepthOrArraySize = 1;
+    objectCBDesc.MipLevels = 1;
+    objectCBDesc.Format = DXGI_FORMAT_UNKNOWN;
+    objectCBDesc.SampleDesc.Count = 1;
+    objectCBDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     context.GetDevice()->CreateCommittedResource(
         &cbHeapProps,
         D3D12_HEAP_FLAG_NONE,
-        &cbDesc,
+        &objectCBDesc,
         D3D12_RESOURCE_STATE_GENERIC_READ,
         nullptr,
-        IID_PPV_ARGS(&constantBuffer)
+        IID_PPV_ARGS(&objectCB)
     );
     D3D12_RANGE readRange = {0, 0}; // We won't read from CPU
-    constantBuffer->Map(0, &readRange, reinterpret_cast<void**>(&pMappedConstantBuffer));
-    #pragma endregion
-    #pragma region pso
-    ComPtr<ID3D12PipelineState> pipelineState;
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
-    psoDesc.pRootSignature = rootSignature.Get();
-    psoDesc.VS = {vertexShader->GetBufferPointer(), vertexShader->GetBufferSize()};
-    psoDesc.PS = {pixelShader->GetBufferPointer(), pixelShader->GetBufferSize()};
-    psoDesc.InputLayout = vb.GetInputDesc();
-    // rasterizing
-    psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-    psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-    psoDesc.RasterizerState.FrontCounterClockwise = FALSE;
-    psoDesc.RasterizerState.DepthBias = D3D12_DEFAULT_DEPTH_BIAS;
-    psoDesc.RasterizerState.DepthBiasClamp = D3D12_DEFAULT_DEPTH_BIAS_CLAMP;
-    psoDesc.RasterizerState.SlopeScaledDepthBias = D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS;
-    psoDesc.RasterizerState.DepthClipEnable = TRUE;
-    psoDesc.RasterizerState.MultisampleEnable = FALSE;
-    psoDesc.RasterizerState.AntialiasedLineEnable = FALSE;
-    psoDesc.RasterizerState.ForcedSampleCount = 0;
-    psoDesc.RasterizerState.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
-    // blending
-    psoDesc.BlendState.AlphaToCoverageEnable = FALSE;
-    psoDesc.BlendState.IndependentBlendEnable = FALSE;
-    const D3D12_RENDER_TARGET_BLEND_DESC defaultRenderTargetBlendDesc = {
-        FALSE, FALSE,
-        D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
-        D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
-        D3D12_LOGIC_OP_NOOP,
-        D3D12_COLOR_WRITE_ENABLE_ALL,
-    };
-    for (UINT i = 0; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
-        psoDesc.BlendState.RenderTarget[i] = defaultRenderTargetBlendDesc;
-    psoDesc.DepthStencilState.DepthEnable = TRUE;
-    psoDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-    psoDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
-    psoDesc.DepthStencilState.StencilEnable = FALSE;
-    psoDesc.SampleMask = UINT_MAX;
-    psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    psoDesc.NumRenderTargets = 1;
-    psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-    psoDesc.SampleDesc.Count = 1;
-    hr = context.GetDevice()->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pipelineState));
-    if (FAILED(hr))
-    {
-        std::cout << "Failed to create Graphics Pipeline State! HR: " << std::hex << hr << std::endl;
-        return -1;
-    }
+    objectCB->Map(0, &readRange, reinterpret_cast<void**>(&pMappedObjectCB));
+
+    ComPtr<ID3D12Resource> frameCB;
+    UINT8* pMappedFrameCB = nullptr;
+    D3D12_RESOURCE_DESC frameCBDesc = {};
+    frameCBDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    frameCBDesc.Width = CalculateConstantBufferSize(sizeof(FrameConstants));
+    frameCBDesc.Height = 1;
+    frameCBDesc.DepthOrArraySize = 1;
+    frameCBDesc.MipLevels = 1;
+    frameCBDesc.Format = DXGI_FORMAT_UNKNOWN;
+    frameCBDesc.SampleDesc.Count = 1;
+    frameCBDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    context.GetDevice()->CreateCommittedResource(
+        &cbHeapProps,
+        D3D12_HEAP_FLAG_NONE,
+        &frameCBDesc,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        nullptr,
+        IID_PPV_ARGS(&frameCB)
+    );
+    frameCB->Map(0, &readRange, reinterpret_cast<void**>(&pMappedFrameCB));
+
+    ComPtr<ID3D12Resource> lightingCB;
+    UINT8* pMappedLightingCB = nullptr;
+    D3D12_RESOURCE_DESC lightingCBDesc = {};
+    lightingCBDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    lightingCBDesc.Width = CalculateConstantBufferSize(sizeof(LightingConstants));
+    lightingCBDesc.Height = 1;
+    lightingCBDesc.DepthOrArraySize = 1;
+    lightingCBDesc.MipLevels = 1;
+    lightingCBDesc.Format = DXGI_FORMAT_UNKNOWN;
+    lightingCBDesc.SampleDesc.Count = 1;
+    lightingCBDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    context.GetDevice()->CreateCommittedResource(
+        &cbHeapProps, D3D12_HEAP_FLAG_NONE, &lightingCBDesc,
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&lightingCB)
+    );
+    lightingCB->Map(0, &readRange, reinterpret_cast<void**>(&pMappedLightingCB));
     #pragma endregion
     
     context.EndFrame();
@@ -416,64 +359,90 @@ int main()
 
         context.BeginFrame();
 
+        auto cmdList = context.GetCommandList();
+
+        context.ClearDSV();
+        context.ConfigMRT();
+
+        cmdList->SetGraphicsRootSignature(rootSig.Get());
+        cmdList->SetPipelineState(gbufferPSO.Get());
+
+        D3D12_VIEWPORT viewport = {0.0f, 0.0f, static_cast<float>(WIDTH), static_cast<float>(HEIGHT), 0.0f, 1.0f};
+        D3D12_RECT scissorRect = {0, 0, static_cast<LONG>(WIDTH), static_cast<LONG>(HEIGHT)};
+        float aspectRatio = static_cast<float>(WIDTH) / static_cast<float>(HEIGHT);
+        
+        cmdList->RSSetViewports(1, &viewport);
+        cmdList->RSSetScissorRects(1, &scissorRect);
+
+        XMFLOAT4 lightPosition = XMFLOAT4(2.0f, 5.0f, -3.0f, 1.0f);
+        XMFLOAT4 viewPosition = XMFLOAT4(0.0f, 0.0f, -3.0f, 1.0f);
+        float time = static_cast<float>(glfwGetTime());
+        XMMATRIX model = XMMatrixRotationX(0.f) * XMMatrixRotationY(time * 0.75);
+        XMMATRIX view = XMMatrixRotationX(-0.2f) * XMMatrixTranslation(0.0f, -0.4f, 3.0f);
+        XMMATRIX proj = XMMatrixPerspectiveFovLH(XMConvertToRadians(45.0f), aspectRatio, 0.1f, 100.0f);
+        ObjectConstants objectCBData;
+        objectCBData.model = XMMatrixTranspose(model);
+        objectCBData.diffuseIndex = 0;
+        objectCBData.normalIndex = 1;
+        objectCBData.specularIndex = 2;
+        memcpy(pMappedObjectCB, &objectCBData, sizeof(ObjectConstants));
+        FrameConstants frameData;
+        frameData.viewProj = XMMatrixTranspose(view * proj);
+        frameData.lightPosition = lightPosition;
+        frameData.viewPosition = viewPosition;
+        memcpy(pMappedFrameCB, &frameData, sizeof(FrameConstants));
+
+        cmdList->SetGraphicsRootConstantBufferView(0, objectCB->GetGPUVirtualAddress());
+        cmdList->SetGraphicsRootConstantBufferView(1, frameCB->GetGPUVirtualAddress());
+
+        ID3D12DescriptorHeap* srvHeaps[] = {context.GetGlobalSRVHeap()};
+        cmdList->SetDescriptorHeaps(_countof(srvHeaps), srvHeaps);
+        cmdList->SetGraphicsRootDescriptorTable(2, context.GetGlobalSRVHeap()->GetGPUDescriptorHandleForHeapStart());
+
+        cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        D3D12_VERTEX_BUFFER_VIEW vbView = vb.GetVBView();
+        D3D12_INDEX_BUFFER_VIEW ibView = ib.GetIBView();
+        cmdList->IASetVertexBuffers(0, 1, &vbView);
+        cmdList->IASetIndexBuffer(&ibView);
+        cmdList->DrawIndexedInstanced(36, 1, 0, 0, 0);
+
+
+        context.TransitionGBuffersToRead();
+
+
         D3D12_RESOURCE_BARRIER barrier = {};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         barrier.Transition.pResource = context.GetCurrentRenderTarget();
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
         barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    
-        context.GetCommandList()->ResourceBarrier(1, &barrier);
+        cmdList->ResourceBarrier(1, &barrier);
 
         D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = context.GetCurrentRTVHandle();
+        cmdList->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+        float clearColor[] = {0.06f, 0.06f, 0.06f, 1.0f};
+        cmdList->ClearRenderTargetView(rtvHandle, clearColor, 0, nullptr);
 
-        constexpr float clearColor[] = {0.06f, 0.06f, 0.06f, 1.0f};
-        context.GetCommandList()->ClearRenderTargetView(rtvHandle, clearColor, 0, nullptr);
+        cmdList->SetPipelineState(lightingPSO.Get());
+        cmdList->SetGraphicsRootSignature(rootSig.Get());
 
-        D3D12_VIEWPORT viewport = {0.0f, 0.0f, static_cast<float>(WIDTH), static_cast<float>(HEIGHT), 0.0f, 1.0f};
-        D3D12_RECT scissorRect = {0, 0, static_cast<LONG>(WIDTH), static_cast<LONG>(HEIGHT)};
-        float aspectRatio = static_cast<float>(WIDTH) / static_cast<float>(HEIGHT);
-        XMMATRIX model = XMMatrixRotationZ(static_cast<float>(glfwGetTime())); // Rotate quad over time
-        XMMATRIX view = XMMatrixTranslation(0.0f, 0.0f, 0.0f);
-        XMMATRIX proj = XMMatrixPerspectiveFovLH(XMConvertToRadians(45.0f), aspectRatio, 0.1f, 100.0f);
-        ObjectConstants cbData;
-        cbData.model = XMMatrixTranspose(model);
-        cbData.vp = XMMatrixTranspose(view * proj);
-        memcpy(pMappedConstantBuffer, &cbData, sizeof(ObjectConstants));
+        LightingConstants lightingCBData;
+        lightingCBData.lightPosition = lightPosition;
+        lightingCBData.viewPosition = viewPosition;
+        lightingCBData.frameIndex = context.GetFrameIndex();
+        memcpy(pMappedLightingCB, &lightingCBData, sizeof(LightingConstants));
 
-        context.GetCommandList()->RSSetViewports(1, &viewport);
-        context.GetCommandList()->RSSetScissorRects(1, &scissorRect);
+        cmdList->SetGraphicsRootConstantBufferView(0, lightingCB->GetGPUVirtualAddress());
+        cmdList->SetGraphicsRootConstantBufferView(1, frameCB->GetGPUVirtualAddress());
 
-        context.GetCommandList()->SetGraphicsRootSignature(rootSignature.Get());
-        context.GetCommandList()->SetPipelineState(pipelineState.Get());
+        cmdList->SetDescriptorHeaps(_countof(srvHeaps), srvHeaps);
+        cmdList->SetGraphicsRootDescriptorTable(2, context.GetGlobalSRVHeap()->GetGPUDescriptorHandleForHeapStart());
 
-        ID3D12DescriptorHeap* heaps[] = {srvHeap.Get()};
-        context.GetCommandList()->SetDescriptorHeaps(1, heaps);
-
-        context.GetCommandList()->SetGraphicsRootDescriptorTable(1, srvHeap->GetGPUDescriptorHandleForHeapStart());
-
-        D3D12_GPU_VIRTUAL_ADDRESS cbvAddress = constantBuffer->GetGPUVirtualAddress();
-        context.GetCommandList()->SetGraphicsRootConstantBufferView(0, cbvAddress);
-
-        context.GetCommandList()->ClearDepthStencilView(
-            dsvHeap->GetCPUDescriptorHandleForHeapStart(),
-            D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr
-        );
-
-        D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle = dsvHeap->GetCPUDescriptorHandleForHeapStart();
-        context.GetCommandList()->OMSetRenderTargets(1, &rtvHandle, FALSE, &dsvHandle);
-
-        context.GetCommandList()->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        D3D12_VERTEX_BUFFER_VIEW vbView = vb.GetVBView();
-        context.GetCommandList()->IASetVertexBuffers(0, 1, &vbView);
-        D3D12_INDEX_BUFFER_VIEW ibView = ib.GetIBView();
-        context.GetCommandList()->IASetIndexBuffer(&ibView);
-
-        context.GetCommandList()->DrawIndexedInstanced(6, 1, 0, 0, 0);
+        cmdList->DrawInstanced(3, 1, 0, 0);
 
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-        context.GetCommandList()->ResourceBarrier(1, &barrier);
+        cmdList->ResourceBarrier(1, &barrier);
 
         context.EndFrame();
     }

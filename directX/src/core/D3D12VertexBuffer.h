@@ -1,14 +1,14 @@
 #pragma once
 
-struct D3D12VertexBuffer_InputDesc_Elem
-{
-    std::string SemanticsName;
-    DXGI_FORMAT Format;
-};
-
 class D3D12VertexBuffer_InputDesc
 {
 public:
+    struct D3D12VertexBuffer_InputDesc_Elem
+    {
+        std::string SemanticsName;
+        DXGI_FORMAT Format;
+    };
+
     D3D12VertexBuffer_InputDesc() = default;
     D3D12VertexBuffer_InputDesc(std::initializer_list<D3D12VertexBuffer_InputDesc_Elem> list);
     D3D12VertexBuffer_InputDesc(const D3D12VertexBuffer_InputDesc& other);
