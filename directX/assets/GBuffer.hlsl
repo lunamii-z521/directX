@@ -3,7 +3,7 @@ cbuffer ObjectConstants : register(b0)
     matrix g_model;
     uint g_diffuseIndex;
     uint g_normalIndex;
-    uint g_specularIndex;
+    uint g_materialORMIndex;
     uint padding;
 };
 cbuffer FrameConstants : register(b1)
@@ -40,6 +40,7 @@ struct PSOutput
     float4 albedo : SV_Target0;
     float4 normal : SV_Target1;
     float4 material : SV_Target2;
+    float4 worldPos : SV_Target3;
 };
 
 PSInput VSMain(VSInput input)
@@ -65,7 +66,7 @@ PSOutput PSMain(PSInput input) : SV_Target
     
     float4 diffMap = g_textures[g_diffuseIndex].Sample(g_sampler, input.uv);
     float3 normMap = g_textures[g_normalIndex].Sample(g_sampler, input.uv).rgb;
-    float  specMap = g_textures[g_specularIndex].Sample(g_sampler, input.uv).r;
+    float3 ormMap = g_textures[g_materialORMIndex].Sample(g_sampler, input.uv).rgb;
 
     float3 T = normalize(input.tangent);
     float3 B = normalize(input.bitangent);
@@ -76,8 +77,17 @@ PSOutput PSMain(PSInput input) : SV_Target
     float3 worldNormal = normalize(mul(localNormal, TBN));
     
     output.albedo = diffMap;
-    output.normal = float4(worldNormal * 0.5f + 0.5f, 1.0f);
-    output.material = float4(specMap, specMap, specMap, 1.0f);
+    output.normal = float4(worldNormal, 1.0f);
+    output.material = float4(
+        ormMap.r, // ambient occlusion
+        ormMap.g, // roughness
+        ormMap.b, // metallic
+    1.0f);
+    
+    //output.albedo = float4(0.82f, 0.82f, 0.82f, 1.0f);
+    //output.normal = float4(N, 1.0f);
+    //output.material = float4(1.0f, 0.3f, 0.85f, 1.0f);
+    output.worldPos = float4(input.fragPos, 1.0f);
    
     return output;
 }
