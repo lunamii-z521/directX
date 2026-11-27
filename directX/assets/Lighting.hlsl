@@ -117,13 +117,14 @@ cbuffer LightingConstants : register(b0)
     float4 g_lightColorIntensity;
 
     uint g_frameIndex;
+    uint g_ssaoMapIndex;
     uint3 g_padding;
 
     float4 g_lightDirection;
     matrix g_lightViewProj;
 
     uint g_shadowMapIndex;
-    uint3 g_shadowPadding;
+    uint2 g_shadowPadding;
 };
 
 float CalculateShadow(float3 worldPosition)
@@ -221,7 +222,9 @@ float4 PSMain(PSInput input) : SV_Target
     float shadow = CalculateShadow(P);
     directLighting *= shadow;
     
-    float3 ambientLighting = 0.05f * albedo * ao; // temp
+    float ssao = g_textures[g_ssaoMapIndex].Load(int3(pixel, 0)).r;
+    float combinedAO = ao * ssao;
+    float3 ambientLighting = 0.05f * albedo * combinedAO;
     
     float3 finalColor = directLighting + ambientLighting;
     

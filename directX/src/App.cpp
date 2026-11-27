@@ -41,13 +41,14 @@ struct LightingConstants
     XMFLOAT4 lightColorIntensity;
 
     uint32_t frameIndex;
+    uint32_t ssaoIndex;
     uint32_t padding[3];
 
     XMFLOAT4 lightDirection;
     XMMATRIX lightViewProj;
 
     uint32_t shadowMapIndex;
-    uint32_t shadowPadding[3];
+    uint32_t shadowPadding[2];
 };
 
 static bool CompileShaderPair(
@@ -126,10 +127,10 @@ int main()
     context.BeginFrame();
 
     float groundVertices[] = {
-        -25.f, -0.501f,  25.f,   0.f, 0.f,   0.f, 1.f, 0.f,   1.f, 0.f, 0.f,
-         25.f, -0.501f,  25.f,   1.f, 0.f,   0.f, 1.f, 0.f,   1.f, 0.f, 0.f,
-         25.f, -0.501f, -25.f,   1.f, 1.f,   0.f, 1.f, 0.f,   1.f, 0.f, 0.f,
-        -25.f, -0.501f, -25.f,   0.f, 1.f,   0.f, 1.f, 0.f,   1.f, 0.f, 0.f
+        -5.f, -0.501f,  5.f,   0.f, 0.f,   0.f, 1.f, 0.f,   1.f, 0.f, 0.f,
+         5.f, -0.501f,  5.f,   1.f, 0.f,   0.f, 1.f, 0.f,   1.f, 0.f, 0.f,
+         5.f, -0.501f, -5.f,   1.f, 1.f,   0.f, 1.f, 0.f,   1.f, 0.f, 0.f,
+        -5.f, -0.501f, -5.f,   0.f, 1.f,   0.f, 1.f, 0.f,   1.f, 0.f, 0.f
     };
     uint32_t groundIndices[] = {
         0, 1, 2,
@@ -598,7 +599,7 @@ int main()
         const XMMATRIX lightView = XMMatrixLookAtLH(lightEye, target, lightUp);
         const XMMATRIX lightProjection = XMMatrixOrthographicLH(80.0f, 80.0f, 0.1f, 80.0f);
         const XMMATRIX lightViewProj = lightView * lightProjection;
-        const XMFLOAT4 viewPosition = {3.0f, 2.2f, -5.0f, 1.0f};
+        const XMFLOAT4 viewPosition = {sin(time)*4, 2.2f, -5.0f, 1.0f};
         const XMMATRIX view = XMMatrixLookAtLH(XMLoadFloat4(&viewPosition), target, XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f));
         const XMMATRIX proj = XMMatrixPerspectiveFovLH(XMConvertToRadians(45.0f), aspectRatio, 0.1f, 100.0f);
         const XMMATRIX model = XMMatrixIdentity();
@@ -718,6 +719,7 @@ int main()
         lightingCBData.viewPosition = viewPosition;
         lightingCBData.lightColorIntensity = XMFLOAT4(1.0f, 1.0f, 1.0f, 7000.0f);
         lightingCBData.frameIndex = frame_idx;
+        lightingCBData.ssaoIndex = ssao.GetOutputSRVIndex(frame_idx);
         XMStoreFloat4(&lightingCBData.lightDirection, lightDirection);
         lightingCBData.lightDirection.w = 0.0f;
         lightingCBData.lightViewProj = XMMatrixTranspose(lightViewProj);
