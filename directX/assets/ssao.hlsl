@@ -1,7 +1,6 @@
-static const uint MAX_SAMPLES = 32; // tips: make sure it agrees with cpp
+static const uint MAX_SAMPLES = 64; // tips: make sure it agrees with cpp
 
 Texture2D g_textures[] : register(t0);
-SamplerState g_sampler : register(s0);
 
 cbuffer SSAOConstants : register(b0)
 {

@@ -523,7 +523,7 @@ void D3D12Context::ConfigMRT()
     CD3DX12_CPU_DESCRIPTOR_HANDLE materialORMHandle(m_rtvHeap->GetCPUDescriptorHandleForHeapStart(), baseIndex + 2, m_rtvDescriptorSize);
     CD3DX12_CPU_DESCRIPTOR_HANDLE worldPosHandle(m_rtvHeap->GetCPUDescriptorHandleForHeapStart(), baseIndex + 3, m_rtvDescriptorSize);
 
-    CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandles[] = {albedoHandle, normalHandle, materialORMHandle, worldPosHandle};
+    CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandles[GBUFFER_ELEMENT_COUNT] = {albedoHandle, normalHandle, materialORMHandle, worldPosHandle};
 
     m_commandList->OMSetRenderTargets(GBUFFER_ELEMENT_COUNT, rtvHandles, FALSE, &dsvHandle);
 

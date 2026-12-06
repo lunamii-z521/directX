@@ -53,7 +53,6 @@ void D3D12SSAO::Execute(
     );
     cmd->ResourceBarrier(1, &toRT);
 
-
     D3D12_VIEWPORT viewport = {};
     viewport.TopLeftX = 0.0f;
     viewport.TopLeftY = 0.0f;
@@ -78,8 +77,7 @@ void D3D12SSAO::Execute(
         nullptr
     );
 
-    const float clearColor[] = {1, 1, 1, 1};
-
+    const float clearColor[] = {0.0f, 0.0f, 0.0f, 0.0f};
     cmd->ClearRenderTargetView(
         m_ssaoRTVs[frameIndex],
         clearColor,
@@ -108,12 +106,8 @@ void D3D12SSAO::Execute(
     cmd->ResourceBarrier(1, &toSRV);
 }
 
-void D3D12SSAO::Resize(
-    UINT width,
-    UINT height)
+void D3D12SSAO::Resize(UINT width, UINT height)
 {
-    ID3D12Device* device = context.GetDevice();
-
     for (UINT i = 0; i < FRAME_COUNT; ++i)
         m_ssaoTextures[i].Reset();
 
@@ -192,7 +186,7 @@ void D3D12SSAO::CreateOutputResources(UINT width, UINT height)
     // Create a CPU-only RTV heap.
     D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
     heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    heapDesc.NumDescriptors = D3D12Context::FRAME_COUNT;
+    heapDesc.NumDescriptors = FRAME_COUNT;
     heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
 
     HRESULT hr = device->CreateDescriptorHeap(
@@ -201,8 +195,6 @@ void D3D12SSAO::CreateOutputResources(UINT width, UINT height)
     );
     if (FAILED(hr))
         throw std::runtime_error("Failed creating SSAO RTV heap");
-
-    auto rtvHandle = m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
 
     D3D12_CLEAR_VALUE clearValue = {};
     clearValue.Format = DXGI_FORMAT_R8_UNORM;
@@ -222,6 +214,7 @@ void D3D12SSAO::CreateOutputResources(UINT width, UINT height)
     D3D12_HEAP_PROPERTIES heapProperties = {};
     heapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
 
+    auto rtvHandle = m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
     for (UINT i = 0; i < FRAME_COUNT; ++i)
     {
         // Create the underlying texture.
@@ -243,7 +236,6 @@ void D3D12SSAO::CreateOutputResources(UINT width, UINT height)
             nullptr,
             m_ssaoRTVs[i]
         );
-
         rtvHandle.ptr += context.GetRTVDescriptorSize();
 
         // Create its SRV in the existing global shader-visible heap.
@@ -267,7 +259,6 @@ void D3D12SSAO::CreateOutputResources(UINT width, UINT height)
 void D3D12SSAO::CreateRootSignature()
 {
     D3D12_DESCRIPTOR_RANGE srvRange = {};
-
     srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     srvRange.NumDescriptors = UINT_MAX;
     srvRange.BaseShaderRegister = 0;

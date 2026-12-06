@@ -6,8 +6,8 @@ extern D3D12Context context;
 class D3D12SSAO
 {
 public:
-    static constexpr UINT FRAME_COUNT = 3;
-    static constexpr UINT MAX_SAMPLES = 32; // tips: make sure it agrees with shaders
+    static constexpr UINT FRAME_COUNT = D3D12Context::FRAME_COUNT;
+    static constexpr UINT MAX_SAMPLES = 64; // tips: make sure it agrees with shaders
 
     void Init(
         UINT ssaoSrvBaseIndex,
@@ -46,7 +46,7 @@ private:
         float intensity;
         float padding[2];
 
-        XMFLOAT4 samples[32];
+        XMFLOAT4 samples[MAX_SAMPLES];
     };
 
     void CreateOutputResources(UINT width, UINT height);

@@ -224,7 +224,7 @@ float4 PSMain(PSInput input) : SV_Target
     
     float ssao = g_textures[g_ssaoMapIndex].Load(int3(pixel, 0)).r;
     float combinedAO = ao * ssao;
-    float3 ambientLighting = 0.05f * albedo * combinedAO;
+    float3 ambientLighting = 0.2f * albedo * combinedAO;
     
     float3 finalColor = directLighting + ambientLighting;
     

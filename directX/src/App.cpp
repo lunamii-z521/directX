@@ -6,6 +6,7 @@
 #include "core/D3D12IndexBuffer.h"
 #include "core/D3D12Texture.h"
 #include "core/D3D12SSAO.h"
+#include "core/D3D12FXAA.h"
 
 constexpr uint32_t WIDTH = 1280;
 constexpr uint32_t HEIGHT = 720;
@@ -13,6 +14,7 @@ constexpr UINT SHADOW_MAP_SIZE = 2048;
 
 D3D12Context context;
 D3D12SSAO ssao;
+D3D12FXAA fxaa;
 
 static constexpr UINT CalculateConstantBufferSize(UINT byteSize) { return (byteSize + 255) & ~255; }
 struct ObjectConstants
@@ -250,10 +252,13 @@ int main()
     if (!CompileShaderPair(L"assets/ssao.hlsl", "VSMain", "PSMain", SSAOVS, SSAOPS)) return -1;
     ssao.Init(
         16,
-        DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R8_UNORM,
         WIDTH, HEIGHT,
         SSAOVS.Get(), SSAOPS.Get()
     );
+    ComPtr<ID3DBlob> FXAAVS, FXAAPS;
+    if (!CompileShaderPair(L"assets/fxaa.hlsl", "VSMain", "PSMain", FXAAVS, FXAAPS)) return -1;
+    fxaa.Init(20, WIDTH, HEIGHT, FXAAVS.Get(), FXAAPS.Get());
 
     ComPtr<ID3D12RootSignature> geometryRootSig = {};
     {
@@ -685,32 +690,25 @@ int main()
         XMFLOAT4X4 viewT = {};
         XMFLOAT4X4 projT = {};
 
-        XMStoreFloat4x4(
-            &viewT,
-            XMMatrixTranspose(view)
-        );
-        XMStoreFloat4x4(
-            &projT,
-            XMMatrixTranspose(proj)
-        );
-        ssao.UpdateConstants(frame_idx, viewT, projT);
+        XMStoreFloat4x4(&viewT, XMMatrixTranspose(view));
+        XMStoreFloat4x4(&projT, XMMatrixTranspose(proj));
         ssao.Execute(frame_idx, viewT, projT);
 
         // ------------------------------------------------------------
         // 4. LIGHTING PASS: sample G-buffers and shadow map.
         // ------------------------------------------------------------
-        D3D12_RESOURCE_BARRIER backBufferBarrier = {};
-        backBufferBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        backBufferBarrier.Transition.pResource = context.GetCurrentRenderTarget();
-        backBufferBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-        backBufferBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        backBufferBarrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        cmdList->ResourceBarrier(1, &backBufferBarrier);
 
-        context.ClearRTV();
-        D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = context.GetCurrentRTVHandle();
-        cmdList->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+        D3D12_CPU_DESCRIPTOR_HANDLE lightingRTV = fxaa.GetSceneColorRTV();
 
+        const float lightingClear[] = {0.0f, 0.0f, 0.0f, 0.0f};
+        cmdList->ClearRenderTargetView(
+            lightingRTV,
+            lightingClear,
+            0,
+            nullptr
+        );
+
+        cmdList->OMSetRenderTargets(1, &lightingRTV, FALSE, nullptr);
         cmdList->SetPipelineState(lightingPSO.Get());
         cmdList->SetGraphicsRootSignature(lightingRootSig.Get());
 
@@ -731,6 +729,30 @@ int main()
         cmdList->SetGraphicsRootDescriptorTable(1, context.GetGlobalSRVHeap()->GetGPUDescriptorHandleForHeapStart());
 
         cmdList->DrawInstanced(3, 1, 0, 0);
+
+        // ------------------------------------------------------------
+        // 5. FXAA PASS
+        // ------------------------------------------------------------
+        D3D12_RESOURCE_BARRIER backBufferBarrier =
+            CD3DX12_RESOURCE_BARRIER::Transition(
+                context.GetCurrentRenderTarget(),
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_RENDER_TARGET
+            );
+        cmdList->ResourceBarrier(1, &backBufferBarrier);
+
+        fxaa.Execute();
+
+        // Backbuffer is ready for presentation.
+        backBufferBarrier = CD3DX12_RESOURCE_BARRIER::Transition(
+            context.GetCurrentRenderTarget(),
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PRESENT
+        );
+
+        cmdList->ResourceBarrier(1, &backBufferBarrier);
+
+        fxaa.Execute();
 
         backBufferBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
         backBufferBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;

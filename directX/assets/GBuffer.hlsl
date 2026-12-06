@@ -84,9 +84,9 @@ PSOutput PSMain(PSInput input) : SV_Target
         ormMap.b, // metallic
     1.0f);
     
-    //output.albedo = float4(0.82f, 0.82f, 0.82f, 1.0f);
-    //output.normal = float4(N, 1.0f);
-    //output.material = float4(1.0f, 0.3f, 0.85f, 1.0f);
+    output.albedo = float4(0.82f, 0.82f, 0.82f, 1.0f);
+    output.normal = float4(N, 1.0f);
+    output.material = float4(1.0f, 0.3f, 0.85f, 1.0f);
     output.worldPos = float4(input.fragPos, 1.0f);
    
     return output;
